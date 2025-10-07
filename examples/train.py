@@ -56,8 +56,8 @@ def run_epoch(algorithm, dataset, general_logger, epoch, config, train, unlabele
         # (they should already be detached in batch_results)
         epoch_y_true.append(detach_and_clone(batch_results['y_true']))
         y_pred = detach_and_clone(batch_results['y_pred'])
-        if config.process_outputs_function is not None:
-            y_pred = process_outputs_functions[config.process_outputs_function](y_pred)
+        prediction_fn = process_outputs_functions[config.process_outputs_function]
+
         epoch_y_pred.append(y_pred)
         epoch_metadata.append(detach_and_clone(batch_results['metadata']))
 
@@ -78,7 +78,9 @@ def run_epoch(algorithm, dataset, general_logger, epoch, config, train, unlabele
     results, results_str = dataset['dataset'].eval(
         epoch_y_pred,
         epoch_y_true,
-        epoch_metadata)
+        epoch_metadata,
+        prediction_fn=prediction_fn
+    )
 
     if config.scheduler_metric_split==dataset['split']:
         algorithm.step_schedulers(
