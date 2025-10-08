@@ -93,6 +93,7 @@ def get_bert_tokenizer(model):
         raise ValueError(f"Model: {model} not recognized.")
 
 def transform_text(text, tokenizer, config):
+    print(text)
     tokens = tokenizer(
         text,
         padding="max_length",
