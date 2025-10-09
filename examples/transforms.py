@@ -93,14 +93,22 @@ def get_bert_tokenizer(model):
         raise ValueError(f"Model: {model} not recognized.")
 
 def transform_text(text, tokenizer, config):
-    print(text)
-    tokens = tokenizer(
-        text,
-        padding="max_length",
-        truncation=True,
-        max_length=config.max_token_length,
-        return_tensors="pt",
-    )
+    try: 
+        tokens = tokenizer(
+            text,
+            padding="max_length",
+            truncation=True,
+            max_length=config.max_token_length,
+            return_tensors="pt",
+        )
+    except Exception as e:
+        print('-' * 80)
+        print(f"{text=}")
+        print(f"{config=}")
+        print(f"{tokenizer=}")
+        print(e)
+        print('-' * 80)
+        raise e
     if config.model == "bert-base-uncased":
         x = torch.stack(
             (
