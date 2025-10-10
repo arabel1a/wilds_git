@@ -1,5 +1,8 @@
 import torch
 
+# Added for mixed-precision training
+from torch.cuda.amp import GradScaler, autocast
+
 from algorithms.group_algorithm import GroupAlgorithm
 from scheduler import initialize_scheduler
 from optimizer import initialize_optimizer
@@ -33,6 +36,9 @@ class SingleModelAlgorithm(GroupAlgorithm):
 
         self.batch_idx = 0
         self.gradient_accumulation_steps = config.gradient_accumulation_steps
+        
+        # Added for mixed-precision training
+        self.scaler = GradScaler()
 
         # initialize the module
         super().__init__(
@@ -77,7 +83,9 @@ class SingleModelAlgorithm(GroupAlgorithm):
         y_true = move_to(y_true, self.device)
         g = move_to(self.grouper.metadata_to_group(metadata), self.device)
 
-        outputs = self.get_model_output(x, y_true)
+        # Added for mixed-precision: wrap forward pass in autocast
+        with autocast():
+            outputs = self.get_model_output(x, y_true)
 
         results = {
             'g': g,
@@ -89,7 +97,9 @@ class SingleModelAlgorithm(GroupAlgorithm):
             x, metadata = unlabeled_batch
             x = x.to(self.device)
             results['unlabeled_metadata'] = metadata
-            results['unlabeled_features'] = self.featurizer(x)
+            # Added for mixed-precision: wrap forward pass in autocast
+            with autocast():
+                results['unlabeled_features'] = self.featurizer(x)
             results['unlabeled_g'] = self.grouper.metadata_to_group(metadata).to(self.device)
         return results
 
@@ -112,7 +122,9 @@ class SingleModelAlgorithm(GroupAlgorithm):
         """
         assert not self.is_training
         results = self.process_batch(batch)
-        results['objective'] = self.objective(results).item()
+        # Added for mixed-precision: wrap loss calculation in autocast
+        with autocast():
+            results['objective'] = self.objective(results).item()
         self.update_log(results)
         return self.sanitize_dict(results)
 
@@ -160,21 +172,36 @@ class SingleModelAlgorithm(GroupAlgorithm):
         Also updates the results dictionary yielded by process_batch().
         Should be overridden to change algorithm update beyond modifying the objective.
         """
-        # compute objective
-        objective = self.objective(results)
+        # --- Start of modified block ---
+        # compute objective in autocast context
+        with autocast():
+            objective = self.objective(results)
         results['objective'] = objective.item()
-        objective.backward()
+
+        # Scale loss and backpropagate
+        self.scaler.scale(objective).backward()
 
         # update model and logs based on effective batch
         if should_step:
+            # Unscale the gradients before clipping
+            self.scaler.unscale_(self.optimizer)
             if self.max_grad_norm:
                 clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-            self.optimizer.step()
+            
+            # Scaler steps the optimizer
+            self.scaler.step(self.optimizer)
+            
+            # Update the scale for next iteration
+            self.scaler.update()
+
             self.step_schedulers(
                 is_epoch=False,
                 metrics=self.log_dict,
                 log_access=False)
-            self.model.zero_grad()
+            
+            # Use optimizer.zero_grad() instead of model.zero_grad()
+            self.optimizer.zero_grad()
+        # --- End of modified block ---
 
     def save_metric_for_logging(self, results, metric, value):
         if isinstance(value, torch.Tensor):
@@ -186,3 +213,4 @@ class SingleModelAlgorithm(GroupAlgorithm):
                 )
         else:
             results[metric] = value
+
