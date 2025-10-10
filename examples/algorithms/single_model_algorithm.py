@@ -1,12 +1,17 @@
 import torch
+import torch.distributed as dist
+
+# Enable faster cuDNN algorithms for fixed input sizes
+torch.backends.cudnn.benchmark = True
 
 # Added for mixed-precision training
-from torch.cuda.amp import GradScaler, autocast
+from torch.amp import GradScaler, autocast
 
 from algorithms.group_algorithm import GroupAlgorithm
 from scheduler import initialize_scheduler
 from optimizer import initialize_optimizer
 from torch.nn import DataParallel
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.nn.utils import clip_grad_norm_
 from utils import move_to
 
@@ -30,15 +35,33 @@ class SingleModelAlgorithm(GroupAlgorithm):
         self.max_grad_norm = config.max_grad_norm
         scheduler = initialize_scheduler(config, self.optimizer, n_train_steps)
 
-        if config.use_data_parallel:
-            model = DataParallel(model)
+        # Move model to device before wrapping
         model.to(config.device)
+
+        # Prefer DistributedDataParallel over DataParallel when available
+        if getattr(config, 'use_data_parallel', False):
+            if dist.is_available() and dist.is_initialized() and torch.cuda.is_available() and 'cuda' in str(config.device):
+                current_device = torch.cuda.current_device()
+                model = DDP(
+                    model,
+                    device_ids=[current_device],
+                    output_device=current_device,
+                    find_unused_parameters=getattr(config, 'ddp_find_unused_parameters', False),
+                )
+            elif torch.cuda.device_count() > 1:
+                # Fallback to DataParallel if DDP not initialized
+                model = DataParallel(model)
 
         self.batch_idx = 0
         self.gradient_accumulation_steps = config.gradient_accumulation_steps
-        
-        # Added for mixed-precision training
-        self.scaler = GradScaler()
+
+        # Mixed-precision setup
+        self.use_amp = config.use_amp
+        self.scaler = GradScaler(device=config.device, enabled=self.use_amp)
+        print(f"Grad scaler scale: {self.scaler.get_scale()}")
+        print(f"AMP enabled: {self.use_amp}")
+        print(f"GradScaler enabled: {self.scaler.is_enabled()}")
+
 
         # initialize the module
         super().__init__(
@@ -53,13 +76,14 @@ class SingleModelAlgorithm(GroupAlgorithm):
         self.model = model
 
     def get_model_output(self, x, y_true):
-        if self.model.needs_y:
-            if self.training:
-                outputs = self.model(x, y_true)
+        with autocast(device_type = x.device.type, enabled=self.use_amp):
+            if self.model.needs_y:
+                if self.training:
+                    outputs = self.model(x, y_true)
+                else:
+                    outputs = self.model(x, None)
             else:
-                outputs = self.model(x, None)
-        else:
-            outputs = self.model(x)
+                outputs = self.model(x)
         return outputs
 
     def process_batch(self, batch, unlabeled_batch=None):
@@ -83,9 +107,7 @@ class SingleModelAlgorithm(GroupAlgorithm):
         y_true = move_to(y_true, self.device)
         g = move_to(self.grouper.metadata_to_group(metadata), self.device)
 
-        # Added for mixed-precision: wrap forward pass in autocast
-        with autocast():
-            outputs = self.get_model_output(x, y_true)
+        outputs = self.get_model_output(x, y_true)
 
         results = {
             'g': g,
@@ -95,12 +117,12 @@ class SingleModelAlgorithm(GroupAlgorithm):
         }
         if unlabeled_batch is not None:
             x, metadata = unlabeled_batch
-            x = x.to(self.device)
+            x = move_to(x, self.device)
             results['unlabeled_metadata'] = metadata
             # Added for mixed-precision: wrap forward pass in autocast
-            with autocast():
+            with autocast(enabled=self.use_amp):
                 results['unlabeled_features'] = self.featurizer(x)
-            results['unlabeled_g'] = self.grouper.metadata_to_group(metadata).to(self.device)
+            results['unlabeled_g'] = move_to(self.grouper.metadata_to_group(metadata), self.device)
         return results
 
     def objective(self, results):
@@ -122,9 +144,7 @@ class SingleModelAlgorithm(GroupAlgorithm):
         """
         assert not self.is_training
         results = self.process_batch(batch)
-        # Added for mixed-precision: wrap loss calculation in autocast
-        with autocast():
-            results['objective'] = self.objective(results).item()
+        results['objective'] = self.objective(results).item()
         self.update_log(results)
         return self.sanitize_dict(results)
 
@@ -172,27 +192,26 @@ class SingleModelAlgorithm(GroupAlgorithm):
         Also updates the results dictionary yielded by process_batch().
         Should be overridden to change algorithm update beyond modifying the objective.
         """
-        # --- Start of modified block ---
-        # compute objective in autocast context
-        with autocast():
-            objective = self.objective(results)
+        objective = self.objective(results)
         results['objective'] = objective.item()
 
-        # Scale loss and backpropagate
         self.scaler.scale(objective).backward()
-
+ 
         # update model and logs based on effective batch
         if should_step:
-            # Unscale the gradients before clipping
-            self.scaler.unscale_(self.optimizer)
+            if self.use_amp:
+                # Unscale the gradients before clipping
+                self.scaler.unscale_(self.optimizer)
             if self.max_grad_norm:
                 clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-            
-            # Scaler steps the optimizer
-            self.scaler.step(self.optimizer)
-            
-            # Update the scale for next iteration
-            self.scaler.update()
+
+            if self.use_amp:
+                # Scaler steps the optimizer
+                self.scaler.step(self.optimizer)
+                # Update the scale for next iteration
+                self.scaler.update()
+            else:
+                self.optimizer.step()
 
             self.step_schedulers(
                 is_epoch=False,
@@ -200,7 +219,7 @@ class SingleModelAlgorithm(GroupAlgorithm):
                 log_access=False)
             
             # Use optimizer.zero_grad() instead of model.zero_grad()
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
         # --- End of modified block ---
 
     def save_metric_for_logging(self, results, metric, value):
