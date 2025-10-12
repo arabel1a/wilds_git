@@ -147,7 +147,7 @@ def main():
     parser.add_argument('--eval_epoch', default=None, type=int, help='If eval_only is set, then eval_epoch allows you to specify evaluating at a particular epoch. By default, it evaluates the best epoch by validation performance.')
 
     # Misc
-    parser.add_argument('--device', type=int, nargs='+', default=[0])
+    parser.add_argument('--device', type=int, nargs='+', default=list(range(torch.cuda.device_count())))
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--log_dir', default='./logs')
     parser.add_argument('--log_every', default=50, type=int)
@@ -167,6 +167,7 @@ def main():
                         help='keyword arguments for wandb.init() passed as key1=value1 key2=value2')
 
     config = parser.parse_args()
+
     config = populate_defaults(config)
 
     # For the GlobalWheat detection dataset,

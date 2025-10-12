@@ -15,14 +15,18 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.nn.utils import clip_grad_norm_
 from utils import move_to
 
+
 class SingleModelAlgorithm(GroupAlgorithm):
     """
     An abstract class for algorithm that has one underlying model.
     """
+
     def __init__(self, config, model, grouper, loss, metric, n_train_steps):
         # get metrics
         self.loss = loss
-        logged_metrics = [self.loss,]
+        logged_metrics = [
+            self.loss,
+        ]
         if metric is not None:
             self.metric = metric
             logged_metrics.append(self.metric)
@@ -30,7 +34,7 @@ class SingleModelAlgorithm(GroupAlgorithm):
             self.metric = None
 
         # initialize models, optimizers, and schedulers
-        if not hasattr(self, 'optimizer') or self.optimizer is None:
+        if not hasattr(self, "optimizer") or self.optimizer is None:
             self.optimizer = initialize_optimizer(config, model)
         self.max_grad_norm = config.max_grad_norm
         scheduler = initialize_scheduler(config, self.optimizer, n_train_steps)
@@ -39,16 +43,24 @@ class SingleModelAlgorithm(GroupAlgorithm):
         model.to(config.device)
 
         # Prefer DistributedDataParallel over DataParallel when available
-        if getattr(config, 'use_data_parallel', False):
-            if dist.is_available() and dist.is_initialized() and torch.cuda.is_available() and 'cuda' in str(config.device):
+        self.use_ddp = config.use_data_parallel
+        if self.use_ddp:
+            if (
+                dist.is_available()
+                and dist.is_initialized()
+                and torch.cuda.is_available()
+                and "cuda" in str(config.device)
+            ):
                 current_device = torch.cuda.current_device()
                 model = DDP(
                     model,
                     device_ids=[current_device],
                     output_device=current_device,
-                    find_unused_parameters=getattr(config, 'ddp_find_unused_parameters', False),
+                    find_unused_parameters=getattr(
+                        config, "ddp_find_unused_parameters", False
+                    ),
                 )
-            elif torch.cuda.device_count() > 1:
+            else:
                 # Fallback to DataParallel if DDP not initialized
                 model = DataParallel(model)
 
@@ -62,22 +74,29 @@ class SingleModelAlgorithm(GroupAlgorithm):
         print(f"AMP enabled: {self.use_amp}")
         print(f"GradScaler enabled: {self.scaler.is_enabled()}")
 
-
         # initialize the module
         super().__init__(
             device=config.device,
             grouper=grouper,
             logged_metrics=logged_metrics,
-            logged_fields=['objective'],
-            schedulers=[scheduler,],
-            scheduler_metric_names=[config.scheduler_metric_name,],
+            logged_fields=["objective"],
+            schedulers=[
+                scheduler,
+            ],
+            scheduler_metric_names=[
+                config.scheduler_metric_name,
+            ],
             no_group_logging=config.no_group_logging,
         )
         self.model = model
 
     def get_model_output(self, x, y_true):
-        with autocast(device_type = x.device.type, enabled=self.use_amp):
-            if self.model.needs_y:
+        with autocast(device_type=x.device.type, enabled=self.use_amp):
+            if self.use_ddp:
+                needs_y = self.model.module.needs_y
+            else:
+                needs_y = self.model.needs_y
+            if needs_y:
                 if self.training:
                     outputs = self.model(x, y_true)
                 else:
@@ -97,7 +116,7 @@ class SingleModelAlgorithm(GroupAlgorithm):
                 - y_true (Tensor): ground truth labels for batch
                 - g (Tensor): groups for batch
                 - metadata (Tensor): metadata for batch
-                - y_pred (Tensor): model output for batch 
+                - y_pred (Tensor): model output for batch
                 - unlabeled_g (Tensor): groups for unlabeled batch
                 - unlabeled_metadata (Tensor): metadata for unlabeled batch
                 - unlabeled_features (Tensor): features for unlabeled batch
@@ -110,19 +129,21 @@ class SingleModelAlgorithm(GroupAlgorithm):
         outputs = self.get_model_output(x, y_true)
 
         results = {
-            'g': g,
-            'y_true': y_true,
-            'y_pred': outputs,
-            'metadata': metadata,
+            "g": g,
+            "y_true": y_true,
+            "y_pred": outputs,
+            "metadata": metadata,
         }
         if unlabeled_batch is not None:
             x, metadata = unlabeled_batch
             x = move_to(x, self.device)
-            results['unlabeled_metadata'] = metadata
+            results["unlabeled_metadata"] = metadata
             # Added for mixed-precision: wrap forward pass in autocast
             with autocast(enabled=self.use_amp):
-                results['unlabeled_features'] = self.featurizer(x)
-            results['unlabeled_g'] = move_to(self.grouper.metadata_to_group(metadata), self.device)
+                results["unlabeled_features"] = self.featurizer(x)
+            results["unlabeled_g"] = move_to(
+                self.grouper.metadata_to_group(metadata), self.device
+            )
         return results
 
     def objective(self, results):
@@ -144,7 +165,7 @@ class SingleModelAlgorithm(GroupAlgorithm):
         """
         assert not self.is_training
         results = self.process_batch(batch)
-        results['objective'] = self.objective(results).item()
+        results["objective"] = self.objective(results).item()
         self.update_log(results)
         return self.sanitize_dict(results)
 
@@ -173,7 +194,10 @@ class SingleModelAlgorithm(GroupAlgorithm):
         # update running statistics and update model if we've reached end of effective batch
         self._update(
             results,
-            should_step=(((self.batch_idx + 1) % self.gradient_accumulation_steps == 0) or (is_epoch_end))
+            should_step=(
+                ((self.batch_idx + 1) % self.gradient_accumulation_steps == 0)
+                or (is_epoch_end)
+            ),
         )
         self.update_log(results)
 
@@ -193,10 +217,10 @@ class SingleModelAlgorithm(GroupAlgorithm):
         Should be overridden to change algorithm update beyond modifying the objective.
         """
         objective = self.objective(results)
-        results['objective'] = objective.item()
+        results["objective"] = objective.item()
 
         self.scaler.scale(objective).backward()
- 
+
         # update model and logs based on effective batch
         if should_step:
             if self.use_amp:
@@ -214,10 +238,9 @@ class SingleModelAlgorithm(GroupAlgorithm):
                 self.optimizer.step()
 
             self.step_schedulers(
-                is_epoch=False,
-                metrics=self.log_dict,
-                log_access=False)
-            
+                is_epoch=False, metrics=self.log_dict, log_access=False
+            )
+
             # Use optimizer.zero_grad() instead of model.zero_grad()
             self.optimizer.zero_grad(set_to_none=True)
         # --- End of modified block ---
@@ -232,4 +255,3 @@ class SingleModelAlgorithm(GroupAlgorithm):
                 )
         else:
             results[metric] = value
-
