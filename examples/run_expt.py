@@ -128,6 +128,7 @@ def main():
     parser.add_argument('--lr', type=float)
     parser.add_argument('--weight_decay', type=float)
     parser.add_argument('--max_grad_norm', type=float)
+    parser.add_argument('--use_amp', action='store_true', help="whether to perform mixed precision training")
     parser.add_argument('--optimizer_kwargs', nargs='*', action=ParseKwargs, default={},
                         help='keyword arguments for optimizer initialization passed as key1=value1 key2=value2')
 

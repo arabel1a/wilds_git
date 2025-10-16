@@ -1,5 +1,6 @@
 import torch
 
+from torch.amp import GradScaler, autocast
 from algorithms.group_algorithm import GroupAlgorithm
 from scheduler import initialize_scheduler
 from optimizer import initialize_optimizer
@@ -34,6 +35,13 @@ class SingleModelAlgorithm(GroupAlgorithm):
         self.batch_idx = 0
         self.gradient_accumulation_steps = config.gradient_accumulation_steps
 
+        # mixed-precision setup
+        self.use_amp = config.use_amp
+        self.scaler = GradScaler(device=config.device, enabled=self.use_amp)
+        print(f"Grad scaler scale: {self.scaler.get_scale()}")
+        print(f"AMP enabled: {self.use_amp}")
+        print(f"GradScaler enabled: {self.scaler.is_enabled()}")
+
         # initialize the module
         super().__init__(
             device=config.device,
@@ -47,13 +55,14 @@ class SingleModelAlgorithm(GroupAlgorithm):
         self.model = model
 
     def get_model_output(self, x, y_true):
-        if self.model.needs_y:
-            if self.training:
-                outputs = self.model(x, y_true)
+        with autocast(device_type = x.device.type, enabled=self.use_amp):
+            if self.model.needs_y:
+                if self.training:
+                    outputs = self.model(x, y_true)
+                else:
+                    outputs = self.model(x, None)
             else:
-                outputs = self.model(x, None)
-        else:
-            outputs = self.model(x)
+                outputs = self.model(x)
         return outputs
 
     def process_batch(self, batch, unlabeled_batch=None):
@@ -87,10 +96,13 @@ class SingleModelAlgorithm(GroupAlgorithm):
         }
         if unlabeled_batch is not None:
             x, metadata = unlabeled_batch
-            x = x.to(self.device)
+            x = move_to(x, self.device)
             results['unlabeled_metadata'] = metadata
-            results['unlabeled_features'] = self.featurizer(x)
-            results['unlabeled_g'] = self.grouper.metadata_to_group(metadata).to(self.device)
+
+            # Added for mixed-precision: wrap forward pass in autocast
+            with autocast(enabled=self.use_amp):
+                results['unlabeled_features'] = self.featurizer(x)
+            results['unlabeled_g'] = move_to(self.grouper.metadata_to_group(metadata), self.device)
         return results
 
     def objective(self, results):
@@ -163,18 +175,27 @@ class SingleModelAlgorithm(GroupAlgorithm):
         # compute objective
         objective = self.objective(results)
         results['objective'] = objective.item()
-        objective.backward()
+        self.scaler.scale(objective).backward()
 
         # update model and logs based on effective batch
         if should_step:
+            if self.use_amp:
+                # unscale gradients before clipping
+                self.scaler.unscale_(self.optimizer)
             if self.max_grad_norm:
                 clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-            self.optimizer.step()
+
+            if self.use_amp:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+
             self.step_schedulers(
                 is_epoch=False,
                 metrics=self.log_dict,
                 log_access=False)
-            self.model.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
 
     def save_metric_for_logging(self, results, metric, value):
         if isinstance(value, torch.Tensor):
