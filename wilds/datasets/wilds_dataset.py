@@ -518,5 +518,5 @@ class WILDSSubset(WILDSDataset):
     def metadata_array(self):
         return self.dataset.metadata_array[self.indices]
 
-    def eval(self, y_pred, y_true, metadata):
-        return self.dataset.eval(y_pred, y_true, metadata)
+    def eval(self, y_pred, y_true, metadata, prediction_fn=None):
+        return self.dataset.eval(y_pred, y_true, metadata, prediction_fn=prediction_fn)
